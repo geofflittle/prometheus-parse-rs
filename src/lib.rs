@@ -2,6 +2,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use itertools::Itertools;
 use once_cell::sync::Lazy;
 use regex::Regex;
+use tracing::debug;
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -10,8 +11,10 @@ use std::ops::Deref;
 static HELP_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^#\s+HELP\s+(\w+)\s+(.+)$").unwrap());
 static TYPE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^#\s+TYPE\s+(\w+)\s+(\w+)").unwrap());
 static SAMPLE_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^(?P<name>\w+)(\{(?P<labels>[^}]+)\})?\s+(?P<value>\S+)(\s+(?P<timestamp>\S+))?")
-        .unwrap()
+    Regex::new(
+        r"^(?P<name>\w+)\s*(\{(?P<labels>[^}]+)\})?\s+(?P<value>\S+)(\s+(?P<timestamp>\S+))?",
+    )
+    .unwrap()
 });
 
 #[derive(Debug, Eq, PartialEq)]
@@ -90,6 +93,31 @@ impl<'a> LineInfo<'a> {
                 _ => LineInfo::Ignored,
             };
         }
+
+        if line.contains("build_info") {
+            tracing::debug!(target: "prometheus_parse::debug", line = line, "Checking line");
+            if let Some(caps) = SAMPLE_RE.captures(line) {
+                tracing::debug!(target: "prometheus_parse::debug", "  -> SUCCESS: SAMPLE_RE captured the line.");
+
+                // Let's inspect each capture group individually
+                let name = caps.name("name").map(|m| m.as_str());
+                let labels = caps.name("labels").map(|m| m.as_str());
+                let value = caps.name("value").map(|m| m.as_str());
+                let timestamp = caps.name("timestamp").map(|m| m.as_str());
+
+                tracing::debug!(
+                    target: "prometheus_parse::debug",
+                    ?name,
+                    ?labels,
+                    ?value,
+                    ?timestamp,
+                    "  -> Captured groups"
+                );
+            } else {
+                tracing::debug!(target: "prometheus_parse::debug", "  -> FAILURE: SAMPLE_RE did NOT capture the line.");
+            }
+        }
+
         match SAMPLE_RE.captures(line) {
             Some(ref caps) => {
                 return match (
@@ -500,6 +528,9 @@ msdos_file_access_time_seconds{path="C:\\DIR\\FILE.TXT",error="Cannot find file:
 # Minimalistic line:
 metric_without_timestamp_and_labels 12.47
 
+# Line with a space before label values
+metric_with_space {a="1",b="2"} 3 4
+
 # A weird metric from before the epoch:
 something_weird{problem="division by zero"} +Inf -3982045
 
@@ -528,7 +559,7 @@ rpc_duration_seconds_count 2693
 "#;
         let br = io::BufReader::new(scrape.as_bytes());
         let s = Scrape::parse(br.lines()).unwrap();
-        assert_eq!(s.samples.len(), 11);
+        assert_eq!(s.samples.len(), 12);
 
         fn assert_match_sample<'a, F>(samples: &'a Vec<Sample>, f: F) -> &'a Sample
         where
@@ -564,6 +595,20 @@ rpc_duration_seconds_count 2693
                         .collect()
                 ),
                 timestamp: Utc.timestamp_millis_opt(1395066363000).unwrap(),
+            }
+        );
+        assert_eq!(
+            assert_match_sample(&s.samples, |s| s.metric == "metric_with_space"),
+            &Sample {
+                metric: "metric_with_space".to_string(),
+                value: Value::Untyped(3f64),
+                labels: Labels(
+                    [("a", "1"), ("b", "2")]
+                        .iter()
+                        .map(pair_to_string)
+                        .collect()
+                ),
+                timestamp: Utc.timestamp_millis_opt(4).unwrap(),
             }
         );
     }
